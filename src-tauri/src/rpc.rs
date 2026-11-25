@@ -31,15 +31,7 @@ impl CodexRpc {
     pub async fn start(binary: &Path, cwd: &Path) -> Result<Arc<Self>, String> {
         let mut command = Command::new(binary);
         command
-            .args([
-                "app-server",
-                "--listen",
-                "stdio://",
-                "-c",
-                "features.plugins=false",
-                "-c",
-                "features.apps=false",
-            ])
+            .args(["app-server", "--listen", "stdio://"])
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
