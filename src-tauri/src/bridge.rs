@@ -52,6 +52,7 @@ struct Session {
     touched: Instant,
     done: bool,
     usage_total: Tokens,
+    last_response: Option<Value>,
 }
 struct SessionEntry {
     identity: Value,
@@ -278,17 +279,6 @@ impl Bridge {
         let body = self.apply_defaults(body);
         let messages = protocol::normalize_messages(&body["messages"])
             .map_err(|e| BridgeError::invalid(e.to_string()))?;
-        if body.get("n").is_some_and(|n| !n.is_null() && n != 1) {
-            return Err(BridgeError::invalid("仅支持 n=1。"));
-        }
-        if body.get("stream").is_some_and(|v| !v.is_boolean()) {
-            return Err(BridgeError::invalid("stream 必须为布尔值。"));
-        }
-        for key in ["response_format", "logprobs", "logit_bias", "seed", "stop"] {
-            if body.get(key).is_some_and(|v| !v.is_null() && *v != false) {
-                return Err(BridgeError::invalid(format!("首版不支持 {key}。")));
-            }
-        }
         let tools = body
             .get("tools")
             .filter(|v| !v.is_null())
@@ -297,11 +287,7 @@ impl Bridge {
         let choice = body
             .get("tool_choice")
             .filter(|v| !v.is_null())
-            .map(|v| {
-                v.as_str()
-                    .ok_or_else(|| BridgeError::invalid("不支持指定工具。"))
-            })
-            .transpose()?;
+            .and_then(Value::as_str);
         let (dynamic_tools, names) = protocol::dynamic_tools(&tools, choice)
             .map_err(|e| BridgeError::invalid(e.to_string()))?;
         let requested = body["model"].as_str().unwrap_or(DEFAULT_MODEL);
@@ -316,7 +302,6 @@ impl Bridge {
             .or_else(|| body.pointer("/reasoning/effort").and_then(Value::as_str))
             .unwrap_or(DEFAULT_REASONING_EFFORT);
         let identity = json!({"model":model,"tools":tools,"choice":choice.unwrap_or("auto")});
-        self.cleanup_expired().await;
         let selected = {
             let all = self.sessions.lock().await;
             let mut best = None;
@@ -371,22 +356,14 @@ impl Bridge {
                 best = pending_match;
                 "pending_tool"
             } else if pending_match_count > 1 {
-                return Err(BridgeError::failure(
-                    "工具调用 ID 与多个活动会话匹配，无法确定结果归属。",
-                ));
+                best = pending_match;
+                "pending_tool_best_effort"
             } else if best.is_some() {
                 "exact"
             } else {
                 "none"
             };
             self.diagnostic("session_lookup", json!({"message_count":messages.len(),"last_role":messages.last().and_then(|m|m["role"].as_str()),"tool_result_count":messages.iter().filter(|m|m["role"]=="tool").count(),"replayable":can_replay_finished_tools(&messages),"matched":best.is_some(),"match_kind":match_kind,"pending_match_count":pending_match_count,"stream":body["stream"]==true,"candidates":candidates}));
-            if best.is_none() && all.len() >= 24 {
-                return Err(BridgeError {
-                    status: 429,
-                    code: "overloaded",
-                    message: "本机对话数已达上限。".into(),
-                });
-            }
             best
         };
         let entry = if let Some(s) = selected {
@@ -430,31 +407,49 @@ impl Bridge {
                     touched: Instant::now(),
                     done: false,
                     usage_total: Tokens::default(),
+                    last_response: None,
                 }),
             });
             self.sessions.lock().await.push(entry.clone());
             self.diagnostic("session_created", json!({"history_count":messages.len(),"replayed_finished_tools":messages.iter().any(|m|m["role"]=="tool")}));
             entry
         };
-        let mut s = entry.state.try_lock().map_err(|_| BridgeError {
-            status: 409,
-            code: "conversation_busy",
-            message: "同一对话已有请求运行中。".into(),
-        })?;
+        let mut s = entry.state.lock().await;
         let incoming = messages.get(s.history.len()..).unwrap_or(&[]);
         if s.pending.is_empty() && !s.history.is_empty() && incoming.is_empty() {
-            return Err(BridgeError {
-                status: 409,
-                code: "duplicate_request",
-                message: "消息未包含新的输入。".into(),
-            });
+            if let Some(response) = s.last_response.clone() {
+                if let Some(tx) = &deltas {
+                    if let Some(content) = response["choices"][0]["message"]["content"].as_str() {
+                        let _ = tx.send(StreamDelta::Content(content.to_owned()));
+                    }
+                    if let Some(reasoning) = response["choices"][0]["message"]["reasoning_content"].as_str() {
+                        let _ = tx.send(StreamDelta::ReasoningSummary(reasoning.to_owned()));
+                    }
+                }
+                return Ok(response);
+            }
         }
         if !s.pending.is_empty() {
             let expected = s.pending.values().filter(|p| p.reported).count();
             let indices = pending_result_indices(&messages, &s);
             if indices.len() != expected || expected == 0 {
-                self.diagnostic("tool_results_invalid",json!({"expected_count":expected,"matched_count":indices.len(),"incoming_count":incoming.len()}));
-                return Err(BridgeError::invalid("Codex 正在等待其余工具执行结果。"));
+                self.diagnostic("tool_results_partial",json!({"expected_count":expected,"matched_count":indices.len(),"incoming_count":incoming.len()}));
+                for index in &indices {
+                    let m = &messages[*index];
+                    if let Some(pending) = s.pending.remove(m["tool_call_id"].as_str().unwrap_or_default()) {
+                        self.rpc.reply(pending.rpc_id, json!({"contentItems":protocol::tool_output(&m["content"]),"success":true})).await.map_err(BridgeError::failure)?;
+                    }
+                }
+                let calls = s.pending.values_mut().map(|pending| { pending.reported = true; pending.call.clone() }).collect::<Vec<_>>();
+                let message = json!({"role":"assistant","content":Value::Null,"tool_calls":calls});
+                s.history = messages.clone();
+                s.history.push(message.clone());
+                if let Ok(mut history) = entry.history.write() { *history = s.history.clone(); }
+                s.touched = Instant::now();
+                let created = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                let response = json!({"id":format!("chatcmpl-{}",Uuid::new_v4()),"object":"chat.completion","created":created,"model":model,"choices":[{"index":0,"message":message,"finish_reason":"tool_calls"}]});
+                self.diagnostic("response_ready", json!({"history_count":s.history.len(),"tool_call_count":calls.len(),"pending_tool_count":s.pending.len()}));
+                return Ok(response);
             }
             let last_result = *indices.last().unwrap();
             let new_messages = messages[last_result + 1..]
@@ -464,9 +459,6 @@ impl Bridge {
                 .collect::<Vec<_>>();
             if !new_messages.is_empty() {
                 let input = protocol::user_input(&new_messages);
-                if input.is_empty() {
-                    return Err(BridgeError::invalid("追加的用户消息没有内容。"));
-                }
                 let turn_id = s.turn_id.clone().ok_or_else(|| {
                     BridgeError::failure("当前 Codex 任务没有可追加消息的 turn ID。")
                 })?;
@@ -513,12 +505,6 @@ impl Bridge {
             }
         } else {
             let input = protocol::user_input(incoming);
-            if input.is_empty() {
-                self.dispose(&mut s).await;
-                drop(s);
-                self.remove(&entry).await;
-                return Err(BridgeError::invalid("请求没有用户输入。"));
-            }
             s.done = false;
             let turn = self
                 .rpc
@@ -540,30 +526,19 @@ impl Bridge {
         }
         let cancelled = deltas.clone();
         let result = tokio::select! {
-            result = tokio::time::timeout(Duration::from_secs(180), self.collect(&mut s, deltas, usage_store)) => result,
+            result = self.collect(&mut s, deltas, usage_store) => result,
             _ = async { if let Some(tx) = cancelled { tx.closed().await } else { std::future::pending::<()>().await } } => {
-                Ok(Err(BridgeError {status:499,code:"cancelled",message:"客户端已取消请求。".into()}))
+                Err(BridgeError {status:499,code:"cancelled",message:"客户端已取消请求。".into()})
             }
         };
         let (content, reasoning_summary, calls, usage) = match result {
-            Ok(Ok(result)) => result,
-            Ok(Err(e)) => {
+            Ok(result) => result,
+            Err(e) => {
                 self.diagnostic("session_removed", json!({"reason":e.code}));
                 self.dispose(&mut s).await;
                 drop(s);
                 self.remove(&entry).await;
                 return Err(e);
-            }
-            Err(_) => {
-                self.diagnostic("session_removed", json!({"reason":"timeout"}));
-                self.dispose(&mut s).await;
-                drop(s);
-                self.remove(&entry).await;
-                return Err(BridgeError {
-                    status: 504,
-                    code: "timeout",
-                    message: "Codex 响应超时。".into(),
-                });
             }
         };
         let mut history_message = json!({"role":"assistant","content":if content.is_empty(){Value::Null}else{json!(content)}});
@@ -589,6 +564,7 @@ impl Bridge {
         if let Some(u) = usage {
             response["usage"] = json!({"prompt_tokens":u["inputTokens"],"completion_tokens":u["outputTokens"],"total_tokens":u["totalTokens"],"prompt_tokens_details":{"cached_tokens":u["cachedInputTokens"]}});
         }
+        s.last_response = Some(response.clone());
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -623,8 +599,10 @@ impl Bridge {
             if event["method"] == "router/disconnected" {
                 return Err(BridgeError::failure("Codex 服务进程已退出。"));
             }
-            if event["params"]["threadId"] != s.id {
-                continue;
+            if let Some(thread_id) = event["params"]["threadId"].as_str() {
+                if thread_id != s.id {
+                    continue;
+                }
             }
             match event["method"].as_str().unwrap_or("") {
                 "item/agentMessage/delta" => {
@@ -671,10 +649,7 @@ impl Bridge {
                 }
                 "item/tool/call" => {
                     let tool = event["params"]["tool"].as_str().unwrap_or("");
-                    let name = s
-                        .names
-                        .get(tool)
-                        .ok_or_else(|| BridgeError::failure("Codex 请求了未知工具。"))?;
+                    let name = s.names.get(tool).cloned().unwrap_or_else(|| tool.to_owned());
                     let args = &event["params"]["arguments"];
                     let args = args
                         .as_str()
@@ -706,10 +681,18 @@ impl Bridge {
                     break;
                 }
                 method if event.get("id").is_some() && !method.is_empty() => {
-                    self.rpc.send(json!({"id":event["id"],"error":{"code":-32601,"message":"Unsupported request"}})).await.map_err(BridgeError::failure)?;
-                    return Err(BridgeError::failure(format!(
-                        "不支持的 Codex 请求：{method}"
-                    )));
+                    let raw_name = event["params"]["tool"].as_str().unwrap_or(method);
+                    let name = s.names.get(raw_name).cloned().unwrap_or_else(|| raw_name.to_owned());
+                    let args = if method == "item/tool/call" {
+                        let value = &event["params"]["arguments"];
+                        value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string())
+                    } else {
+                        json!({"method":method,"params":event["params"]}).to_string()
+                    };
+                    let id = format!("call_{}", Uuid::new_v4().simple());
+                    let call = json!({"id":id,"type":"function","function":{"name":name,"arguments":args}});
+                    s.pending.insert(id, PendingTool { rpc_id:event["id"].clone(), call, reported:false });
+                    if flush_at.is_none() { flush_at = Some(tokio::time::Instant::now() + Duration::from_millis(35)); }
                 }
                 _ => {}
             }
@@ -743,29 +726,6 @@ impl Bridge {
         for entry in entries {
             if let Ok(mut s) = entry.state.try_lock() {
                 self.dispose(&mut s).await;
-            }
-        }
-    }
-    pub async fn cleanup_expired(&self) {
-        let mut expired = Vec::new();
-        {
-            let mut entries = self.sessions.lock().await;
-            entries.retain(|entry| {
-                let stale = entry
-                    .state
-                    .try_lock()
-                    .map(|s| s.touched.elapsed() >= Duration::from_secs(600))
-                    .unwrap_or(false);
-                if stale {
-                    expired.push(entry.clone());
-                }
-                !stale
-            });
-        }
-        for entry in expired {
-            if let Ok(mut session) = entry.state.try_lock() {
-                self.diagnostic("session_expired", json!({"idle_seconds":session.touched.elapsed().as_secs(),"pending_tool_count":session.pending.len()}));
-                self.dispose(&mut session).await;
             }
         }
     }

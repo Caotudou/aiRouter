@@ -6,11 +6,10 @@ import { resolveCodexBinary } from './codex-binary.mjs';
 
 // Stdio keeps account credentials inside the installed Codex process.
 export class CodexRpc extends EventEmitter {
-  constructor({ binary = 'codex', cwd, timeout = 30000 } = {}) {
+  constructor({ binary = 'codex', cwd } = {}) {
     super();
     this.binary = binary;
     this.cwd = cwd;
-    this.timeout = timeout;
     this.pending = new Map();
     this.nextId = 0;
     this.child = null;
@@ -26,7 +25,7 @@ export class CodexRpc extends EventEmitter {
 
   async connect() {
     this.resolvedBinary = await resolveCodexBinary(this.binary);
-    const child = spawn(this.resolvedBinary, ['app-server', '--listen', 'stdio://', '-c', 'mcp_servers={}'], {
+    const child = spawn(this.resolvedBinary, ['app-server', '--listen', 'stdio://'], {
       cwd: this.cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
     });
     this.child = child;
@@ -45,7 +44,6 @@ export class CodexRpc extends EventEmitter {
       } else if (this.pending.has(message.id)) {
         const p = this.pending.get(message.id);
         this.pending.delete(message.id);
-        clearTimeout(p.timer);
         if (message.error) p.reject(new RouterError(message.error.message, 502, 'codex_rpc_error'));
         else p.resolve(message.result);
       }
@@ -68,22 +66,16 @@ export class CodexRpc extends EventEmitter {
   request(method, params = {}) {
     return new Promise((resolve, reject) => {
       const id = ++this.nextId;
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new RouterError(`Codex 请求超时：${method}`, 504, 'timeout'));
-      }, this.timeout);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject });
       try { this.send({ id, method, params }); }
-      catch (e) { clearTimeout(timer); this.pending.delete(id); reject(e); }
+      catch (e) { this.pending.delete(id); reject(e); }
     });
   }
 
   reply(id, result) { this.send({ id, result }); }
-  reject(id, message) { this.send({ id, error: { code: -32601, message } }); }
-
   fail(error) {
     this.ready = false;
-    for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(error); }
+    for (const p of this.pending.values()) p.reject(error);
     this.pending.clear();
     this.emit('disconnected', error);
   }

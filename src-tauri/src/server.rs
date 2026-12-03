@@ -26,17 +26,15 @@ pub(crate) const CONNECTION_TEST_HEADER: &str = "x-ai-router-connection-test";
 #[derive(Clone)]
 struct Api {
     bridge: Arc<Bridge>,
-    token: Arc<str>,
+    tokens: Arc<std::sync::RwLock<Vec<String>>>,
 }
 
 pub struct ServerHandle {
     shutdown: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
-    sweeper: tokio::task::JoinHandle<()>,
 }
 impl ServerHandle {
     pub async fn stop(mut self) {
-        self.sweeper.abort();
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
@@ -50,24 +48,25 @@ impl ServerHandle {
     }
 }
 
-pub async fn start(bridge: Arc<Bridge>, token: String, port: u16) -> Result<ServerHandle, String> {
-    if token.len() < 24 {
+pub async fn start(
+    bridge: Arc<Bridge>,
+    tokens: Arc<std::sync::RwLock<Vec<String>>>,
+    port: u16,
+) -> Result<ServerHandle, String> {
+    if tokens
+        .read()
+        .map_err(|_| "无法读取 API Key 列表。".to_string())?
+        .iter()
+        .any(|token| token.len() < 24)
+    {
         return Err("本机 API Key 长度不足。".into());
     }
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
         .await
         .map_err(|e| format!("无法监听端口 {port}：{e}"))?;
-    let cleanup_bridge = bridge.clone();
-    let sweeper = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
-        loop {
-            interval.tick().await;
-            cleanup_bridge.cleanup_expired().await;
-        }
-    });
     let router = Router::new().fallback(any(handle)).with_state(Api {
         bridge,
-        token: token.into(),
+        tokens,
     });
     let (tx, rx) = oneshot::channel();
     let task = tokio::spawn(async move {
@@ -80,7 +79,6 @@ pub async fn start(bridge: Arc<Bridge>, token: String, port: u16) -> Result<Serv
     Ok(ServerHandle {
         shutdown: Some(tx),
         task,
-        sweeper,
     })
 }
 
@@ -119,15 +117,24 @@ async fn handle(State(api): State<Api>, req: Request) -> Response {
     if req.headers().contains_key(header::ORIGIN) {
         return error(403, "invalid_origin", "不接受网页跨域调用。");
     }
-    let expected = format!("Bearer {}", api.token);
     let supplied = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if supplied.len() != expected.len()
-        || !bool::from(supplied.as_bytes().ct_eq(expected.as_bytes()))
-    {
+    let authorized = api
+        .tokens
+        .read()
+        .map(|tokens| {
+            tokens.iter().fold(false, |matched, token| {
+                let expected = format!("Bearer {token}");
+                let current = supplied.len() == expected.len()
+                    && bool::from(supplied.as_bytes().ct_eq(expected.as_bytes()));
+                matched | current
+            })
+        })
+        .unwrap_or(false);
+    if !authorized {
         return error(401, "invalid_api_key", "本机 API Key 无效。");
     }
     let method = req.method().clone();
@@ -175,9 +182,9 @@ async fn handle(State(api): State<Api>, req: Request) -> Response {
     } else {
         api.bridge.usage().cloned()
     };
-    let bytes = match to_bytes(req.into_body(), 16 * 1024 * 1024).await {
+    let bytes = match to_bytes(req.into_body(), usize::MAX).await {
         Ok(b) => b,
-        Err(_) => return error(413, "request_too_large", "请求内容超过 16 MB。"),
+        Err(_) => return error(400, "invalid_body", "无法读取请求内容。"),
     };
     let body: Value = match serde_json::from_slice(&bytes) {
         Ok(Value::Object(v)) => Value::Object(v),

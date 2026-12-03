@@ -34,6 +34,7 @@ struct Settings {
     binary: String,
     default_model: String,
     default_reasoning_effort: String,
+    api_keys: Vec<ApiKeyMetadata>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -42,13 +43,26 @@ impl Default for Settings {
             binary: "codex".into(),
             default_model: DEFAULT_MODEL.into(),
             default_reasoning_effort: DEFAULT_REASONING_EFFORT.into(),
+            api_keys: Vec::new(),
         }
     }
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct ApiKeyMetadata {
+    id: String,
+    name: String,
+}
+#[derive(Clone)]
+struct ApiKeyRecord {
+    metadata: ApiKeyMetadata,
+    token: Option<String>,
 }
 struct Core {
     directory: PathBuf,
     settings: Settings,
     token: String,
+    api_keys: Vec<ApiKeyRecord>,
+    auth_tokens: Arc<std::sync::RwLock<Vec<String>>>,
     resolved: Option<PathBuf>,
     rpc: Option<Arc<CodexRpc>>,
     bridge: Option<Arc<Bridge>>,
@@ -69,7 +83,7 @@ struct AppState {
 impl Core {
     fn new(directory: PathBuf) -> Result<Self, String> {
         std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-        let settings = std::fs::read(directory.join("settings.json"))
+        let settings: Settings = std::fs::read(directory.join("settings.json"))
             .ok()
             .and_then(|v| serde_json::from_slice(&v).ok())
             .or_else(|| {
@@ -109,11 +123,40 @@ impl Core {
             }
             Err(e) => return Err(format!("无法读取本机密钥：{e}")),
         };
+        let api_keys = settings
+            .api_keys
+            .iter()
+            .map(|metadata| {
+                let entry = keyring::Entry::new(
+                    "local.airouter.desktop",
+                    &format!("api-key-{}", metadata.id),
+                )
+                .map_err(|e| format!("无法读取 API Key「{}」：{e}", metadata.name))?;
+                let token = match entry.get_password() {
+                    Ok(token) => Some(token),
+                    Err(keyring::Error::NoEntry) => None,
+                    Err(e) => {
+                        return Err(format!("无法读取 API Key「{}」：{e}", metadata.name))
+                    }
+                };
+                Ok(ApiKeyRecord {
+                    metadata: metadata.clone(),
+                    token,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let auth_tokens = Arc::new(std::sync::RwLock::new(
+            std::iter::once(token.clone())
+                .chain(api_keys.iter().filter_map(|key| key.token.clone()))
+                .collect(),
+        ));
         let usage = Arc::new(UsageStore::new(directory.join("usage")));
         Ok(Self {
             directory,
             settings,
             token,
+            api_keys,
+            auth_tokens,
             resolved: None,
             rpc: None,
             bridge: None,
@@ -126,6 +169,16 @@ impl Core {
             error: None,
             logs: Vec::new(),
         })
+    }
+    fn refresh_auth_tokens(&self) -> Result<(), String> {
+        let tokens = std::iter::once(self.token.clone())
+            .chain(self.api_keys.iter().filter_map(|key| key.token.clone()))
+            .collect();
+        *self
+            .auth_tokens
+            .write()
+            .map_err(|_| "无法更新 API Key 列表。".to_string())? = tokens;
+        Ok(())
     }
     fn log(&mut self, status: &str) {
         let at = SystemTime::now()
@@ -261,7 +314,7 @@ async fn router_start(state: State<'_, AppState>) -> Result<Value, String> {
         c.server = Some(
             server::start(
                 c.bridge.clone().ok_or("服务未初始化")?,
-                c.token.clone(),
+                c.auth_tokens.clone(),
                 c.settings.port,
             )
             .await?,
@@ -378,6 +431,14 @@ async fn router_copy(
         "url" => format!("http://127.0.0.1:{}/v1", c.settings.port),
         "key" => c.token.clone(),
         "model" => "codex-local".into(),
+        field if field.starts_with("key:") => {
+            let id = &field[4..];
+            c.api_keys
+                .iter()
+                .find(|key| key.metadata.id == id)
+                .and_then(|key| key.token.clone())
+                .ok_or("找不到该 API Key，或系统凭据已丢失。")?
+        }
         "all" => format!(
             "Base URL: http://127.0.0.1:{}/v1\nAPI Key: {}\nModel: {}\nReasoning effort: {}",
             c.settings.port, c.token, "codex-local", c.settings.default_reasoning_effort
@@ -385,6 +446,86 @@ async fn router_copy(
         _ => return Err("未知复制字段。".into()),
     };
     app.clipboard().write_text(value).map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn router_api_keys(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
+    let c = state.core.lock().await;
+    Ok(c.api_keys
+        .iter()
+        .map(|key| {
+            let masked = key
+                .token
+                .as_deref()
+                .map(|token| format!("••••{}", &token[token.len().saturating_sub(4)..]))
+                .unwrap_or_else(|| "凭据不可用".into());
+            json!({"id":key.metadata.id,"name":key.metadata.name,"masked":masked,"available":key.token.is_some()})
+        })
+        .collect())
+}
+#[tauri::command]
+async fn router_add_api_key(state: State<'_, AppState>, name: String) -> Result<Value, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err("名称不能为空，且最多 64 个字符。".into());
+    }
+    let mut c = state.core.lock().await;
+    let metadata = ApiKeyMetadata {
+        id: uuid::Uuid::new_v4().simple().to_string(),
+        name: name.into(),
+    };
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let entry = keyring::Entry::new(
+        "local.airouter.desktop",
+        &format!("api-key-{}", metadata.id),
+    )
+    .map_err(|e| e.to_string())?;
+    entry
+        .set_password(&token)
+        .map_err(|e| format!("无法保存 API Key：{e}"))?;
+    let mut updated = c.settings.clone();
+    updated.api_keys.push(metadata.clone());
+    if let Err(error) = c.persist_settings(&updated).await {
+        let _ = entry.delete_credential();
+        return Err(error);
+    }
+    c.settings = updated;
+    c.api_keys.push(ApiKeyRecord {
+        metadata: metadata.clone(),
+        token: Some(token.clone()),
+    });
+    c.refresh_auth_tokens()?;
+    Ok(json!({"id":metadata.id,"name":metadata.name,"key":token}))
+}
+#[tauri::command]
+async fn router_revoke_api_key(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let mut c = state.core.lock().await;
+    let index = c
+        .api_keys
+        .iter()
+        .position(|key| key.metadata.id == id)
+        .ok_or("找不到该 API Key。")?;
+    let record = c.api_keys[index].clone();
+    let entry = keyring::Entry::new("local.airouter.desktop", &format!("api-key-{id}"))
+        .map_err(|e| e.to_string())?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => {}
+        Err(e) => return Err(format!("无法撤销 API Key：{e}")),
+    }
+    let mut updated = c.settings.clone();
+    updated.api_keys.retain(|key| key.id != id);
+    if let Err(error) = c.persist_settings(&updated).await {
+        if let Some(token) = &record.token {
+            let _ = entry.set_password(token);
+        }
+        return Err(error);
+    }
+    c.settings = updated;
+    c.api_keys.remove(index);
+    c.refresh_auth_tokens()
 }
 #[tauri::command]
 async fn router_choose_binary(app: tauri::AppHandle) -> Result<Option<String>, String> {
@@ -402,6 +543,9 @@ async fn router_choose_binary(app: tauri::AppHandle) -> Result<Option<String>, S
 
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
@@ -468,6 +612,9 @@ pub fn run() {
             router_set_defaults,
             router_test,
             router_copy,
+            router_api_keys,
+            router_add_api_key,
+            router_revoke_api_key,
             router_choose_binary
         ])
         .build(tauri::generate_context!())

@@ -37,3 +37,18 @@
   .usage-charts { grid-template-columns: 1fr; }
   .usage-totals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+.api-key-create { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px; align-items: end; }
+.api-key-create label { font-size: 12px; color: var(--muted); }
+.api-key-create input { display: block; max-width: 420px; }
+.api-key-list { margin-top: 10px; }
+.api-key-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 0; border-top: 1px solid var(--line); }
+.api-key-details, .api-key-actions { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.api-key-details strong { font-size: 13px; }
+.api-key-details code { color: var(--muted); }
+.api-key-actions .danger { color: var(--error); }
+.api-key-created { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 12px; padding: 14px; border: 1px solid #c2dacc; border-radius: 8px; background: #f0f7f3; }
+.api-key-created[hidden] { display: none; }
+.api-key-created strong { font-size: 13px; }
+.api-key-created p { margin: 4px 0 8px; }
+.api-key-created code { display: block; }
+@media (max-width: 720px) { .api-key-create { grid-template-columns: 1fr; } .api-key-create input { max-width: none; } .api-key-row { align-items: flex-start; flex-direction: column; } .api-key-created { align-items: flex-start; flex-direction: column; } }

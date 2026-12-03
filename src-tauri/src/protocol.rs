@@ -15,47 +15,29 @@ pub enum ProtocolError {
 
 /// Canonical representation used to match a client's history with a live turn.
 pub fn normalize_messages(messages: &Value) -> Result<Vec<Value>, ProtocolError> {
-    let messages = messages
-        .as_array()
-        .filter(|m| !m.is_empty())
-        .ok_or(ProtocolError::InvalidRequest("messages 必须是非空数组。"))?;
+    let Some(messages) = messages.as_array() else { return Ok(Vec::new()) };
     messages.iter().map(|m| {
-        let role = m.get("role").and_then(Value::as_str).filter(|r| matches!(*r, "system" | "developer" | "user" | "assistant" | "tool"))
-            .ok_or(ProtocolError::InvalidRequest("不支持的消息角色。"))?;
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
         let content = m.get("content").cloned().unwrap_or(Value::Null);
-        if !(content.is_string() || content.is_null() || content.is_array()) {
-            return Err(ProtocolError::InvalidRequest("content 必须为文本或内容数组。"));
-        }
-        if let Some(parts) = content.as_array() {
-            for part in parts {
-                let valid = match part.get("type").and_then(Value::as_str) {
-                    Some("text") => part.get("text").is_some_and(Value::is_string),
-                    Some("image_url") => part.pointer("/image_url/url").is_some_and(Value::is_string),
-                    _ => false,
-                };
-                if !valid { return Err(ProtocolError::Unsupported("首版只支持文本和 image_url 图片内容。")); }
-            }
-        }
+        let content = match content {
+            Value::Array(parts) => Value::Array(parts.into_iter().map(|part| {
+                let valid = part.get("type").and_then(Value::as_str).is_some_and(|kind| {
+                    (kind == "text" && part.get("text").is_some_and(Value::is_string))
+                        || (kind == "image_url" && part.pointer("/image_url/url").is_some_and(Value::is_string))
+                });
+                if valid { part } else { json!({"type":"text","text":part.to_string()}) }
+            }).collect()),
+            Value::Null | Value::String(_) => content,
+            other => json!(other.to_string()),
+        };
         let mut out = json!({"role":role,"content":content});
         if let Some(name) = m.get("name") { out["name"] = name.clone(); }
         if let Some(calls) = m.get("tool_calls") {
-            let calls = calls.as_array().ok_or(ProtocolError::InvalidRequest("tool_calls 格式无效。"))?;
-            let mut normalized = Vec::with_capacity(calls.len());
-            for call in calls {
-                let id = call.get("id").and_then(Value::as_str).filter(|v| !v.is_empty());
-                let name = call.pointer("/function/name").and_then(Value::as_str);
-                let args = call.pointer("/function/arguments").and_then(Value::as_str);
-                if call.get("type").and_then(Value::as_str) != Some("function") || id.is_none() || name.is_none() || args.is_none() {
-                    return Err(ProtocolError::InvalidRequest("tool_calls 格式无效。"));
-                }
-                normalized.push(json!({"id":id.unwrap(),"type":"function","function":{"name":name.unwrap(),"arguments":args.unwrap()}}));
-            }
-            out["tool_calls"] = Value::Array(normalized);
+            out["tool_calls"] = calls.clone();
             if out["content"] == "" { out["content"] = Value::Null; }
         }
-        if role == "tool" {
-            out["tool_call_id"] = m.get("tool_call_id").filter(|v| v.is_string()).cloned()
-                .ok_or(ProtocolError::InvalidRequest("工具结果缺少 tool_call_id。"))?;
+        if role == "tool" && m.get("tool_call_id").is_some() {
+            out["tool_call_id"] = m["tool_call_id"].clone();
         }
         Ok(out)
     }).collect()
@@ -66,41 +48,30 @@ pub fn dynamic_tools(
     tools: &Value,
     choice: Option<&str>,
 ) -> Result<(Vec<Value>, HashMap<String, String>), ProtocolError> {
-    let tools = tools
-        .as_array()
-        .ok_or(ProtocolError::InvalidRequest("tools 必须为数组。"))?;
-    if !matches!(choice, None | Some("auto") | Some("none")) {
-        return Err(ProtocolError::Unsupported(
-            "首版支持 tool_choice=auto/none，暂不支持强制指定工具。",
-        ));
-    }
+    let tools = tools.as_array().cloned().unwrap_or_default();
     let mut result = Vec::new();
     let mut names = HashMap::new();
     for (index, tool) in tools.iter().enumerate() {
+        if tool.get("type").and_then(Value::as_str) != Some("function") { continue; }
         let name = tool
             .pointer("/function/name")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
         let schema = tool
             .pointer("/function/parameters")
-            .filter(|s| s.is_object());
-        if tool.get("type").and_then(Value::as_str) != Some("function")
-            || name.is_none()
-            || schema.is_none()
-        {
-            return Err(ProtocolError::InvalidRequest(
-                "首版仅支持具有 parameters 的 function 工具。",
-            ));
-        }
-        let name = name.unwrap();
+            .filter(|s| s.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({"type":"object","properties":{}}));
+        let name = if name.is_empty() { format!("tool_{index}") } else { name.to_owned() };
         let codex_name = format!("wb_tool_{index}");
         let description = tool
             .pointer("/function/description")
             .and_then(Value::as_str)
             .unwrap_or("");
-        names.insert(codex_name.clone(), name.to_owned());
+        names.insert(codex_name.clone(), name.clone());
         if choice != Some("none") {
-            result.push(json!({"type":"function","name":codex_name,"description":format!("{name}: {description}"),"inputSchema":schema.unwrap()}));
+            result.push(json!({"type":"function","name":codex_name,"description":format!("{name}: {description}"),"inputSchema":schema}));
         }
     }
     Ok((result, names))

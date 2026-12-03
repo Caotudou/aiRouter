@@ -81,6 +81,34 @@ function render(s) {
   if (!s.logs.length) $('logs').textContent = '暂无运行记录';
   if (s.error) show(s.error, true);
 }
+async function renderApiKeys() {
+  const section = $('api-keys');
+  if (typeof window.router.apiKeys !== 'function') { section.hidden = true; return; }
+  section.hidden = false;
+  const list = $('api-key-list');
+  list.replaceChildren();
+  const keys = await window.router.apiKeys();
+  if (!keys.length) {
+    const empty = document.createElement('p'); empty.className = 'footnote'; empty.textContent = '还没有额外密钥。原有本机密钥仍可继续使用。'; list.append(empty); return;
+  }
+  for (const key of keys) {
+    const row = document.createElement('div'); row.className = 'api-key-row';
+    const details = document.createElement('div'); details.className = 'api-key-details';
+    const name = document.createElement('strong'); name.textContent = key.name;
+    const masked = document.createElement('code'); masked.textContent = key.masked;
+    details.append(name, masked);
+    const actions = document.createElement('div'); actions.className = 'api-key-actions';
+    const copy = document.createElement('button'); copy.className = 'copy'; copy.textContent = '复制'; copy.disabled = !key.available;
+    copy.onclick = () => run(copy, async () => { await window.router.copy(`key:${key.id}`); show('已复制该 API Key。'); });
+    const revoke = document.createElement('button'); revoke.className = 'copy danger'; revoke.textContent = '撤销';
+    revoke.onclick = () => {
+      if (window.confirm(`撤销“${key.name}”？使用该密钥的客户端将无法继续连接。`)) {
+        run(revoke, async () => { await window.router.revokeApiKey(key.id); await renderApiKeys(); $('api-key-created').hidden = true; show('API Key 已撤销。'); });
+      }
+    };
+    actions.append(copy, revoke); row.append(details, actions); list.append(row);
+  }
+}
 async function run(button, fn) {
   if (working) return;
   working = true; const original = button.textContent; button.disabled = true; button.textContent = '处理中…';
@@ -103,5 +131,14 @@ $('apply-defaults').onclick = () => run($('apply-defaults'), async () => {
 $('browse').onclick = async () => { const binary = await window.router.chooseBinary(); if (binary) $('binary').value = binary; };
 for (const button of document.querySelectorAll('[data-copy]')) button.onclick = () => run(button, async () => { await window.router.copy(button.dataset.copy); show('已复制到剪贴板。'); });
 $('copy-all').onclick = () => run($('copy-all'), async () => { await window.router.copy('all'); show('已复制 Base URL、API Key 和模型名称。'); });
-window.router.refresh().then(render).catch(e => show(String(e?.message || e), true));
+$('api-key-add').onclick = () => run($('api-key-add'), async () => {
+  const created = await window.router.addApiKey($('api-key-name').value);
+  $('api-key-name').value = '';
+  $('api-key-secret').textContent = created.key;
+  $('api-key-created-copy').dataset.copy = `key:${created.id}`;
+  $('api-key-created').hidden = false;
+  await renderApiKeys();
+  show(`已创建“${created.name}”，可复制到对应客户端使用。`);
+});
+window.router.refresh().then(async s => { render(s); await renderApiKeys(); }).catch(e => show(String(e?.message || e), true));
 setInterval(async () => { if (!working) render(await window.router.status()); }, 3000);

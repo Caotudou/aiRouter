@@ -121,14 +121,7 @@ impl CodexRpc {
             self.pending.lock().await.remove(&id);
             return Err(error);
         }
-        match tokio::time::timeout(Duration::from_secs(30), rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("Codex 连接已关闭。".into()),
-            Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(format!("Codex 请求超时：{method}"))
-            }
-        }
+        rx.await.unwrap_or_else(|_| Err("Codex 连接已关闭。".into()))
     }
 
     pub async fn reply(&self, id: Value, result: Value) -> Result<(), String> {

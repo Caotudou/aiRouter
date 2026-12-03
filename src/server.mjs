@@ -7,13 +7,9 @@ function json(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-async function readBody(req, limit = 16 * 1024 * 1024) {
-  let size = 0; const chunks = [];
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > limit) throw new RouterError('请求内容超过 16 MB。', 413, 'request_too_large');
-    chunks.push(chunk);
-  }
+async function readBody(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
   catch { throw new RouterError('请求必须是有效 JSON。', 400, 'invalid_json'); }
 }
@@ -83,7 +79,6 @@ export function createApiServer({ bridge, token, log = () => {} }) {
       else json(res, error.status || 500, data);
     } finally { clearInterval(heartbeat); }
   });
-  server.requestTimeout = 60000;
   server.headersTimeout = 15000;
   return server;
 }
